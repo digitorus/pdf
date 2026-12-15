@@ -225,33 +225,31 @@ func testPDFReaderAt(t *testing.T, ra io.ReaderAt, size int64, name string, expe
 	safeCall(t, name, "Outline", func() { _ = r.Outline() })
 
 	// === All Pages (comprehensive) ===
-	numPages := r.NumPage()
-	for i := 1; i <= numPages; i++ {
-		pageNum := i
-		safeCall(t, name, fmt.Sprintf("Page(%d)", pageNum), func() {
-			page := r.Page(pageNum)
-			if page.V.Kind() == Null {
-				return
-			}
+	safeCall(t, name, "Page(1)", func() { _ = r.Page(1) })
+	safeCall(t, name, "Pages", func() {
+		pageNum := 0
+		for page := range r.Pages() {
+			pageNum++
+			safeCall(t, name, fmt.Sprintf("Page(%d)", pageNum), func() {
+				// Resources and fonts
+				_ = page.Resources()
+				fonts := page.Fonts()
+				for _, fontName := range fonts {
+					font := page.Font(fontName)
+					_ = font.BaseFont()
+					_ = font.FirstChar()
+					_ = font.LastChar()
+					_ = font.Widths()
+					_ = font.Encoder()
+				}
 
-			// Resources and fonts
-			_ = page.Resources()
-			fonts := page.Fonts()
-			for _, fontName := range fonts {
-				font := page.Font(fontName)
-				_ = font.BaseFont()
-				_ = font.FirstChar()
-				_ = font.LastChar()
-				_ = font.Widths()
-				_ = font.Encoder()
-			}
-
-			// Content extraction
-			content := page.Content()
-			_ = content.Text
-			_ = content.Rect
-		})
-	}
+				// Content extraction
+				content := page.Content()
+				_ = content.Text
+				_ = content.Rect
+			})
+		}
+	})
 
 	// === All Xref Objects ===
 	xrefs := r.Xref()

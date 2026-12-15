@@ -6,52 +6,87 @@ package pdf
 
 import (
 	"fmt"
+	"iter"
 	"strings"
 )
 
-// A Page represent a single page in a PDF file.
+// A Page represents a single page in a PDF file.
 // The methods interpret a Page dictionary stored in V.
 type Page struct {
 	V Value
 }
 
-// Page returns the page for the given page number.
-// Page numbers are indexed starting at 1, not 0.
-// If the page is not found, Page returns a Page with p.V.IsNull().
+// Page returns the given one-based page in document order. For an invalid
+// or missing page number the returned Page has a null V. Use [Reader.Pages]
+// when reading multiple pages to avoid restarting traversal for each lookup.
 func (r *Reader) Page(num int) Page {
-	num-- // now 0-indexed
-	page := r.Trailer().Key("Root").Key("Pages")
-Search:
-	for page.Key("Type").Name() == "Pages" {
-		count := int(page.Key("Count").Int64())
-		if count < num {
-			return Page{}
-		}
-		kids := page.Key("Kids")
-		for i := 0; i < kids.Len(); i++ {
-			kid := kids.Index(i)
-			if kid.Key("Type").Name() == "Pages" {
-				c := int(kid.Key("Count").Int64())
-				if num < c {
-					page = kid
-					continue Search
-				}
-				num -= c
-				continue
-			}
-			if kid.Key("Type").Name() == "Page" {
-				if num == 0 {
-					return Page{kid}
-				}
-				num--
+	if num > 0 {
+		for page := range r.Pages() {
+			num--
+			if num == 0 {
+				return page
 			}
 		}
-		break
 	}
 	return Page{}
 }
 
-// NumPage returns the number of pages in the PDF file.
+// Pages returns a reusable iterator over reachable pages in document order.
+// It follows /Kids rather than relying on declared /Count values. It skips
+// missing or unrecognized nodes and visits each indirect node at most once.
+// Stopping iteration leaves the remaining branches unread.
+func (r *Reader) Pages() iter.Seq[Page] {
+	return func(yield func(Page) bool) {
+		// Inspect raw references before resolution. Direct dictionaries share
+		// the pointer of their container. Indirect /Kids arrays can themselves
+		// be shared by multiple branches and must only be traversed once.
+		seen := make(map[objptr]bool)
+		resolve := func(parent Value, obj Object) Value {
+			if obj.Kind == Indirect {
+				if seen[obj.PtrVal] {
+					return Value{}
+				}
+				seen[obj.PtrVal] = true
+			}
+			return r.resolve(parent.ptr, obj)
+		}
+		catalog := r.Trailer().Key("Root")
+		root := resolve(catalog, catalog.obj.DictVal["Pages"])
+		if root.Key("Type").Name() != "Pages" {
+			return
+		}
+
+		// Keep just the next child of each open branch on the stack.
+		type branch struct {
+			kids Value
+			next int
+		}
+		children := func(node Value) branch {
+			return branch{kids: resolve(node, node.obj.DictVal["Kids"])}
+		}
+		stack := []branch{children(root)}
+		for len(stack) > 0 {
+			top := &stack[len(stack)-1]
+			if top.next == top.kids.Len() {
+				stack = stack[:len(stack)-1]
+				continue
+			}
+			kid := resolve(top.kids, top.kids.obj.ArrayVal[top.next])
+			top.next++
+			switch kid.Key("Type").Name() {
+			case "Pages":
+				stack = append(stack, children(kid))
+			case "Page":
+				if !yield(Page{V: kid}) {
+					return
+				}
+			}
+		}
+	}
+}
+
+// NumPage returns the page count declared in the PDF page tree.
+// It may differ from the number of pages returned by [Reader.Pages].
 func (r *Reader) NumPage() int {
 	return int(r.Trailer().Key("Root").Key("Pages").Key("Count").Int64())
 }
