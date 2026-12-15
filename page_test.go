@@ -2,41 +2,104 @@ package pdf
 
 import (
 	"bytes"
+	"fmt"
+	"slices"
 	"sort"
 	"testing"
 )
 
+func pageTreeReader(objects ...string) *Reader {
+	r := &Reader{}
+	setObjects(r, objects...)
+	r.trailer = Object{Kind: Dict, DictVal: map[string]Object{
+		"Root": {Kind: Dict, DictVal: map[string]Object{
+			"Pages": {Kind: Indirect, PtrVal: objptr{id: 1}},
+		}},
+	}}
+	return r
+}
+
 func TestReaderPage(t *testing.T) {
-	// Mock cross-references
-	xref := []xref{
-		{ptr: objptr{id: 0, gen: 0}}, // 0
-		{ptr: objptr{id: 1, gen: 0}}, // Pages
-		{ptr: objptr{id: 2, gen: 0}}, // Page 1
+	r := pageTreeReader(
+		"<< /Type /Pages /Count 20 /Kids [2 0 R 3 0 R] >>",
+		"<< /Type /Pages /Count 0 /Kids [4 0 R 5 0 R] >>",
+		"<< /Type /Page /Parent 1 0 R >>",
+		"<< /Type /Page /Parent 2 0 R >>",
+		"<< /Type /Page /Parent 2 0 R >>",
+	)
+	if got := r.NumPage(); got != 20 {
+		t.Fatalf("declared page count = %d, want 20", got)
 	}
-
-	r := &Reader{
-		xref: xref,
+	for i, id := range []uint32{4, 5, 3} {
+		if got := r.Page(i + 1).V.GetPtr().GetID(); got != id {
+			t.Errorf("Page(%d) = object %d, want %d", i+1, got, id)
+		}
 	}
+	for _, n := range []int{-1, 0, 4} {
+		if !r.Page(n).V.IsNull() {
+			t.Errorf("Page(%d) should be empty", n)
+		}
+	}
+}
 
-	// Mock Trailer with Root -> Pages -> Kid (Page 1)
-	root := Object{Kind: Dict, DictVal: make(map[string]Object)}
-	pages := Object{Kind: Dict, DictVal: make(map[string]Object)}
-	page1 := Object{Kind: Dict, DictVal: make(map[string]Object)}
+func TestPagesEarlyStopAndRestart(t *testing.T) {
+	r := pageTreeReader(
+		"<< /Type /Pages /Kids [2 0 R 3 0 R] >>",
+		"<< /Type /Page >>",
+		"<< /Type /Page >>",
+	)
+	pages := r.Pages()
+	for page := range pages {
+		if page.V.ptr.id != 2 {
+			t.Fatal("wrong first page")
+		}
+		break
+	}
+	if _, ok := r.objCache[3]; ok {
+		t.Fatal("read second page after break")
+	}
+	for pass := 0; pass < 2; pass++ {
+		var got []uint32
+		for page := range pages {
+			got = append(got, page.V.ptr.id)
+		}
+		if !slices.Equal(got, []uint32{2, 3}) {
+			t.Fatalf("pass %d: pages %v", pass, got)
+		}
+	}
+}
 
-	pages.DictVal["Type"] = Object{Kind: Name, NameVal: "Pages"}
-	pages.DictVal["Count"] = Object{Kind: Integer, Int64Val: 1}
-	pages.DictVal["Kids"] = Object{Kind: Array, ArrayVal: []Object{{Kind: Indirect, PtrVal: objptr{id: 2}}}}
+func TestPagesRepeatedReferences(t *testing.T) {
+	r := pageTreeReader(
+		"<< /Type /Pages /Kids [2 0 R 3 0 R 2 0 R] >>",
+		"<< /Type /Pages /Kids [1 0 R 3 0 R] >>",
+		"<< /Type /Page >>",
+	)
+	if pages := slices.Collect(r.Pages()); len(pages) != 1 || pages[0].V.ptr.id != 3 {
+		t.Fatalf("expected just page 3, got %d pages", len(pages))
+	}
+}
 
-	page1.DictVal["Type"] = Object{Kind: Name, NameVal: "Page"}
-	page1.DictVal["Parent"] = Object{Kind: Indirect, PtrVal: objptr{id: 1}}
+func TestPagesDirectEntries(t *testing.T) {
+	r := pageTreeReader(
+		"<< /Type /Pages /Kids 2 0 R >>",
+		"[null 99 0 R << /Type /Page /N 1 >> << /Type /Page /N 2 >>]",
+	)
+	var got []int64
+	for p := range r.Pages() {
+		got = append(got, p.V.Key("N").Int64())
+	}
+	if !slices.Equal(got, []int64{1, 2}) {
+		t.Fatalf("direct pages = %v", got)
+	}
+}
 
-	root.DictVal["Pages"] = Object{Kind: Indirect, PtrVal: objptr{id: 1}}
-	r.trailer = Object{Kind: Dict, DictVal: map[string]Object{"Root": root}}
-
-	// We need r.GetObject to work for these IDs.
-	// In my refactored Reader, GetObject reads from file.
-	// For testing, I might need to override it or use a real file.
-	// Actually, I can use NewReader on a small buffer if I construct the PDF bytes.
+func TestPagesEmpty(t *testing.T) {
+	for _, r := range []*Reader{{}, pageTreeReader("<< /Type /Pages >>")} {
+		if len(slices.Collect(r.Pages())) != 0 {
+			t.Error("unexpected pages")
+		}
+	}
 }
 
 func TestPageInheritance(t *testing.T) {
@@ -362,5 +425,76 @@ Q
 	// Tj(Text) -> T, e, x, t
 	if len(content.Text) < 3 {
 		t.Errorf("expected at least 3 text elements, got %d", len(content.Text))
+	}
+}
+
+func TestPagesSharedKidsArray(t *testing.T) {
+	r := pageTreeReader(
+		"<< /Type /Pages /Kids [2 0 R 3 0 R] >>",
+		"<< /Type /Pages /Kids 4 0 R >>",
+		"<< /Type /Pages /Kids 4 0 R >>",
+		"[<< /Type /Page >> << /Type /Page >>]",
+	)
+	if got := len(slices.Collect(r.Pages())); got != 2 {
+		t.Fatalf("shared array yielded %d pages, want 2", got)
+	}
+}
+
+func TestPagesReferenceGeneration(t *testing.T) {
+	for _, refs := range []string{"2 0 R 2 1 R", "2 1 R 2 0 R"} {
+		r := pageTreeReader(
+			"<< /Type /Pages /Kids ["+refs+"] >>",
+			"<< /Type /Page >>",
+		)
+		for pass := 0; pass < 2; pass++ {
+			pages := slices.Collect(r.Pages())
+			if len(pages) != 1 || pages[0].V.ptr != (objptr{id: 2}) {
+				t.Fatalf("refs %s pass %d: want only 2 0 R, got %d pages", refs, pass, len(pages))
+			}
+		}
+	}
+}
+
+func TestPagesFromPDF(t *testing.T) {
+	var buf bytes.Buffer
+	buf.WriteString("%PDF-1.7\n")
+	objects := []string{
+		"<< /Type /Catalog /Pages 2 0 R >>",
+		"<< /Type /Pages /Count 3 /Kids [3 0 R 4 0 R 5 0 R] /MediaBox [0 0 100 100] /Resources << >> >>",
+		"<< /Type /Pages /Parent 2 0 R /Count 1 /Kids [7 0 R] >>",
+		"<< /Type /Pages /Parent 2 0 R /Count 1 /Kids [6 0 R] >>",
+		"<< /Type /Page /Parent 2 0 R >>",
+		"<< /Type /Page /Parent 4 0 R >>",
+		"<< /Type /Page /Parent 3 0 R >>",
+	}
+	var offsets []int
+	for i, obj := range objects {
+		offsets = append(offsets, buf.Len())
+		fmt.Fprintf(&buf, "%d 0 obj\n%s\nendobj\n", i+1, obj)
+	}
+	start := buf.Len()
+	buf.WriteString("xref\n0 8\n0000000000 65535 f \n")
+	for _, offset := range offsets {
+		fmt.Fprintf(&buf, "%010d 00000 n \n", offset)
+	}
+	fmt.Fprintf(&buf, "trailer\n<< /Size 8 /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n", start)
+	r, err := NewReader(bytes.NewReader(buf.Bytes()), int64(buf.Len()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []uint32
+	for page := range r.Pages() {
+		got = append(got, page.V.GetPtr().GetID())
+		if page.Resources().Kind() != Dict {
+			t.Error("missing inherited resources")
+		}
+	}
+	if !slices.Equal(got, []uint32{7, 6, 5}) {
+		t.Fatalf("page order %v", got)
+	}
+	for i, id := range got {
+		if r.Page(i+1).V.GetPtr().GetID() != id {
+			t.Errorf("Page(%d) disagrees with Pages", i+1)
+		}
 	}
 }

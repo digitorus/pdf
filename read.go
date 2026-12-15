@@ -733,16 +733,17 @@ func (r *Reader) resolve(parent objptr, x Object) (v Value) {
 
 	if x.Kind == Indirect {
 		ptr := x.PtrVal
-		// Check cache first
+		// The cache is indexed by object number alone. Check the generation
+		// against the xref even on cache hits, just as on a cold lookup.
+		if ptr.id >= uint32(len(r.xref)) || r.xref[ptr.id].ptr != ptr {
+			return Value{}
+		}
 		if v, ok := r.objCache[ptr.id]; ok {
 			return v
 		}
 
-		if ptr.id >= uint32(len(r.xref)) {
-			return Value{}
-		}
 		xref := r.xref[ptr.id]
-		if xref.ptr != ptr || !xref.inStream && xref.offset == 0 {
+		if !xref.inStream && xref.offset == 0 {
 			return Value{}
 		}
 		var obj Object

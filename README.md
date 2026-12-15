@@ -53,6 +53,20 @@ if err := root.Err(); err != nil {
 }
 ```
 
+### Reading pages
+
+Use `r.Page(1)` for the first page. A missing page has a null `V`.
+For a single pass in document order, use the iterator and break when done.
+
+```go
+for page := range r.Pages() {
+    fmt.Println(page.Fonts())
+}
+```
+
+`r.NumPage()` reads the declared count. The iterator follows the actual page
+tree and skips repeated references, so the two counts can differ.
+
 ### Encrypted documents
 
 ```go
